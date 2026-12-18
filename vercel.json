@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "rewrites": [
+    {
+      "source": "/health",
+      "destination": "/api/index?__path=/health"
+    },
+    {
+      "source": "/routes",
+      "destination": "/api/index?__path=/routes"
+    },
+    {
+      "source": "/vehicles",
+      "destination": "/api/index?__path=/vehicles"
+    },
+    {
+      "source": "/route",
+      "destination": "/api/index?__path=/route"
+    },
+    {
+      "source": "/stop",
+      "destination": "/api/index?__path=/stop"
+    },
+    {
+      "source": "/",
+      "destination": "/api/index?__path=/"
+    }
+  ]
+}
