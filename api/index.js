@@ -9,6 +9,7 @@
  *   /vehicles?hat=all
  *   /vehicles?hat=101
  *   /route?hat=101
+ *   /route-detail?hat=101
  *   /stop?id=4004
  */
 
@@ -88,6 +89,29 @@ function findRoute(input) {
   if (exact) return exact;
   const q = normKey(raw);
   return ROUTES.find(r => normKey(r.code) === q || normKey(r.orig) === q || normKey(r.name) === q) || null;
+}
+
+function parseGeomLines(geomRaw) {
+  const lines = [];
+  try {
+    const parsed = typeof geomRaw === "string" ? JSON.parse(geomRaw) : geomRaw;
+    const geom = parsed?.geometry || parsed;
+    if (!geom || !geom.coordinates) return lines;
+    const rawParts = geom.type === "LineString" ? [geom.coordinates] : geom.coordinates;
+    for (const part of rawParts) {
+      if (!Array.isArray(part)) continue;
+      const pts = [];
+      for (const p of part) {
+        const lon = Number(p[0]);
+        const lat = Number(p[1]);
+        if (lat >= 35 && lat <= 43 && lon >= 25 && lon <= 45) {
+          pts.push([lat, lon]);
+        }
+      }
+      if (pts.length > 1) lines.push(pts);
+    }
+  } catch (_) {}
+  return lines;
 }
 
 function aesEncrypt(text) {
@@ -277,7 +301,7 @@ export default async function handler(req, res) {
         return sendJson(res, {
           ok: true,
           service: "atosis-asis-vercel-proxy",
-          version: "2.0",
+          version: "2.1",
           routeCount: ROUTES.length,
           tokenOk: Boolean(tok),
           cityCode: 9
@@ -294,7 +318,7 @@ export default async function handler(req, res) {
     return sendJson(res, {
       ok: true,
       service: "atosis-asis-vercel-proxy",
-      version: "2.0",
+      version: "2.1",
       routeCount: ROUTES.length
     });
   }
@@ -386,20 +410,7 @@ export default async function handler(req, res) {
       }
 
       const v = variants[0];
-      const geom = JSON.parse(v.Geom).geometry;
-      const rawParts = geom.type === "LineString" ? [geom.coordinates] : geom.coordinates;
-      const lines = [];
-      for (const part of rawParts) {
-        const pts = [];
-        for (const p of part) {
-          const lon = Number(p[0]);
-          const lat = Number(p[1]);
-          if (lat >= 35 && lat <= 43 && lon >= 25 && lon <= 45) {
-            pts.push([lat, lon]);
-          }
-        }
-        if (pts.length > 1) lines.push(pts);
-      }
+      const lines = parseGeomLines(v.Geom);
 
       return sendJson(res, {
         ok: true,
@@ -413,17 +424,99 @@ export default async function handler(req, res) {
     }
   }
 
+  if (pathname === "/route-detail") {
+    const rawHat = (url.searchParams.get("hat") || "").trim();
+    const routeObj = findRoute(rawHat);
+    if (!routeObj || !routeObj.rc) {
+      return sendJson(res, { ok: false, error: "Geçerli bir Aydın hat kodu bulunamadı" }, 404);
+    }
+
+    try {
+      const data = await asisRequest(`Avl/Get/RouteByRouteId?RouteIds=${encodeURIComponent(routeObj.rc)}`, null);
+      const routeList = data?.Result?.Route;
+      if (!Array.isArray(routeList) || routeList.length === 0) {
+        return sendJson(res, { ok: false, error: "Güzergâh verisi bulunamadı" }, 404);
+      }
+      const rawVariants = (routeList[0]?.RouteVariants || []).slice(0, 2);
+      if (rawVariants.length === 0) {
+        return sendJson(res, { ok: false, error: "Güzergâh yönü bulunamadı" }, 404);
+      }
+
+      const variants = await Promise.all(
+        rawVariants.map(async (v, idx) => {
+          const lines = parseGeomLines(v.Geom);
+          let stops = [];
+          try {
+            const stRes = await asisRequest(
+              `Avl/Get/RouteVariantStations?RouteVariantId=${encodeURIComponent(v.Id)}`,
+              null
+            );
+            const groups = stRes?.Result?.routeVariantStops || [];
+            const rawStops = groups[0]?.station || [];
+            stops = rawStops
+              .map(p => ({
+                id: String(p.Id ?? ""),
+                name: String(p.Title || p.StopTitle || "Durak").trim(),
+                lat: Number(p.Latitude),
+                lng: Number(p.Longitude)
+              }))
+              .filter(s => Number.isFinite(s.lat) && Number.isFinite(s.lng));
+          } catch (_) {}
+
+          return {
+            id: v.Id,
+            direction: v.DirectionTypeTitle || (idx === 0 ? "Gidiş" : "Dönüş"),
+            title: v.Title || routeObj.name,
+            duration: v.Duration || 0,
+            lines,
+            stops
+          };
+        })
+      );
+
+      return sendJson(res, {
+        ok: true,
+        code: routeObj.code,
+        hat: routeObj.code,
+        name: routeObj.name,
+        variants
+      }, 200, 1800);
+    } catch (err) {
+      return sendJson(res, { ok: false, error: String(err.message || err) }, 502);
+    }
+  }
+
   if (pathname === "/stop") {
     const stopId = Number(url.searchParams.get("id"));
     if (!Number.isInteger(stopId) || stopId <= 0) {
       return sendJson(res, { ok: false, error: "Geçerli bir ?id= durak numarası girin" }, 400);
     }
     try {
-      const data = await asisRequest("StationRemainingTime", { stopId });
+      let rows = [];
+      try {
+        const r1 = await asisRequest(`Avl/Get/StationApproachingVehicles?StationId=${stopId}`, null);
+        rows = r1?.Result?.Route || [];
+      } catch (_) {}
+
+      if (!Array.isArray(rows) || rows.length === 0) {
+        const r2 = await asisRequest("StationRemainingTime", { stopId });
+        rows = Array.isArray(r2?.Result) ? r2.Result : [];
+      }
+
+      const arrivals = rows.map(item => {
+        const matched = findRoute(item.BusLineCode || item.BusLineShortName || "");
+        return {
+          line: matched ? matched.code : (item.BusLineShortName || item.BusLineCode || "-"),
+          minutes: item.RemainingTimeCurr ?? null,
+          plate: item.BusPlate || ""
+        };
+      });
+
       return sendJson(res, {
         ok: true,
         stopId,
-        result: Array.isArray(data?.Result) ? data.Result : []
+        arrivals,
+        result: rows
       }, 200, 15);
     } catch (err) {
       return sendJson(res, { ok: false, error: String(err.message || err) }, 502);
@@ -432,6 +525,7 @@ export default async function handler(req, res) {
 
   return sendJson(res, {
     service: "ATOSİS v2 — Aydın Aykart / ASİS Vercel Köprüsü",
+    version: "2.1",
     routes: [
       "/health?test=1",
       "/routes",
@@ -439,6 +533,7 @@ export default async function handler(req, res) {
       "/vehicles?hat=all",
       "/vehicles?hat=101",
       "/route?hat=101",
+      "/route-detail?hat=101",
       "/stop?id=4004"
     ]
   });
